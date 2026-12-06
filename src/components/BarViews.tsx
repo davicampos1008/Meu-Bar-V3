@@ -1360,10 +1360,9 @@ export const StockView: React.FC<{
               🛒 Compras & Perdas
             </button>
           )}
-          {canEditMenu && hasPricing && (
+          {canEditMenu && hasPricing && unpricedAvailable.length === 0 && (
             <button type="button" className="b sm" onClick={onGoPrices}>
               Precificação
-              {unpricedAvailable.length > 0 && ` (${unpricedAvailable.length})`}
             </button>
           )}
         </div>
@@ -3563,6 +3562,7 @@ export const MoreView: React.FC<{
   userEmail?: string | null;
   avatarUrl?: string | null;
   onOpenEditProfile?: () => void;
+  onOpenUpdates?: () => void;
   onToast?: (msg: string) => void;
 }> = ({
   bar,
@@ -3601,6 +3601,7 @@ export const MoreView: React.FC<{
   userEmail,
   avatarUrl,
   onOpenEditProfile,
+  onOpenUpdates,
   onToast,
 }) => {
   const open = bar.accepting_orders !== false;
@@ -3798,21 +3799,14 @@ export const MoreView: React.FC<{
             Gestão do Negócio
           </div>
           <div className="panel space-y-3">
-            <button
-              type="button"
-              className="w-full flex items-center justify-between gap-2 bg-transparent border-0 p-0 text-left cursor-pointer text-[var(--tx)]"
-              onClick={() => onOpenManagement('dashboard')}
-            >
-              <div>
-                <div className="font-bold text-[15px]">
-                  📊 Central de Gestão {!isProPlan ? '· Pro' : ''}
-                </div>
-                <div className="text-xs text-[var(--mut)] mt-0.5">
-                  Financeiro, garçons, promoções, compras, reservas e impressora
-                </div>
+            <div>
+              <div className="font-bold text-[15px]">
+                📊 Central de Gestão {!isProPlan ? '· Pro' : ''}
               </div>
-              <span className="text-xl text-[var(--mut)]">›</span>
-            </button>
+              <div className="text-xs text-[var(--mut)] mt-0.5">
+                Financeiro, garçons, promoções, compras, reservas e impressora
+              </div>
+            </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-2 border-t border-[var(--bd)]">
               <button
@@ -4152,7 +4146,19 @@ export const MoreView: React.FC<{
             </button>
           )}
 
-          <PWAInstallButton variant="row" />
+          {onOpenUpdates ? (
+            <button type="button" className="menu-row-item" onClick={onOpenUpdates}>
+              <div className="menu-row-text">
+                <div className="menu-row-title">📱 Atualizações & APK</div>
+                <div className="menu-row-sub">
+                  Versão do app, sincronização na nuvem, instalação e download do APK Android
+                </div>
+              </div>
+              <span className="menu-row-chev">›</span>
+            </button>
+          ) : (
+            <PWAInstallButton variant="row" />
+          )}
 
           {onOpenSupportChat && (
             <button

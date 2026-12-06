@@ -6,13 +6,23 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const buildTimestamp = new Date().toISOString();
   return {
+    define: {
+      __BUILD_TIMESTAMP__: JSON.stringify(buildTimestamp),
+    },
     plugins: [
       react(),
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['logo.png', 'apple-touch-icon.png', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-512-maskable.png'],
+        includeAssets: [
+          'logo.png',
+          'apple-touch-icon.png',
+          'icons/icon-192.png',
+          'icons/icon-512.png',
+          'icons/icon-512-maskable.png',
+        ],
         manifest: {
           id: '/',
           name: 'Meu Bar',
@@ -48,9 +58,52 @@ export default defineConfig(() => {
         },
         workbox: {
           cleanupOutdatedCaches: true,
+          skipWaiting: true,
+          clientsClaim: true,
+          navigateFallback: null,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          // Não congelar HTML/JS/CSS no precache — atualizações na nuvem chegam na hora via NetworkFirst
+          globPatterns: ['**/*.{ico,png,svg,webp,woff,woff2}'],
           runtimeCaching: [
+            // Endpoints locais de backend (ex: /api/app-update, /api/image-search) nunca ficam presos em cache
+            {
+              urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
+              handler: 'NetworkOnly',
+            },
+            // Navegação HTML sempre busca rede primeiro para atualizar telas instantaneamente no celular
+            {
+              urlPattern: ({ request }) =>
+                request.mode === 'navigate' || request.destination === 'document',
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'app-html-networkfirst',
+                networkTimeoutSeconds: 4,
+                expiration: {
+                  maxEntries: 20,
+                  maxAgeSeconds: 60 * 60 * 24 * 3,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            // Bundles JS e CSS sempre usam NetworkFirst para evitar bundle antigo congelado
+            {
+              urlPattern: ({ request }) =>
+                request.destination === 'script' || request.destination === 'style',
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'app-bundles-networkfirst',
+                networkTimeoutSeconds: 4,
+                expiration: {
+                  maxEntries: 60,
+                  maxAgeSeconds: 60 * 60 * 24 * 7,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',

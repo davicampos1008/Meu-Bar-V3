@@ -7,7 +7,7 @@ import {
   verifyQuickPin,
   type SavedQuickProfile,
 } from '../lib/quickAuth';
-import { sb, writeBarSafe } from '../lib/supabase';
+import { describeNetworkError, sb, wakeUpDatabase, writeBarSafe } from '../lib/supabase';
 import { slugHandle } from '../lib/utils';
 import type { Bar, BarEntry, JobPost, StaffProfile, UserCoords } from '../types/meubar';
 import { PWAInstallButton } from './PWAControls';
@@ -196,7 +196,24 @@ export const LoginScreen: React.FC<{
   const [busy, setBusy] = useState(false);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
 
+  useEffect(() => {
+    // Acorda silenciosamente conexões em repouso antes de o usuário clicar em Entrar
+    void wakeUpDatabase(8000);
+  }, []);
+
   const pwStrength = evaluatePasswordStrength(password);
+
+  const isTransientAuthError = (raw: string) => {
+    const low = raw.toLowerCase();
+    return (
+      low.includes('failed to fetch') ||
+      low.includes('network') ||
+      low.includes('load failed') ||
+      low.includes('timeout') ||
+      low.includes('timed out') ||
+      low.includes('fetch')
+    );
+  };
 
   const formatAuthError = (raw: string) => {
     const low = raw.toLowerCase();
@@ -208,6 +225,9 @@ export const LoginScreen: React.FC<{
     }
     if (low.includes('user already registered')) {
       return 'Este e-mail já possui conta. Clique em "Entrar".';
+    }
+    if (isTransientAuthError(raw)) {
+      return describeNetworkError(raw);
     }
     return raw;
   };
@@ -237,10 +257,25 @@ export const LoginScreen: React.FC<{
         return;
       }
       setBusy(true);
-      const r = await sb.auth.signInWithPassword({ email: em, password });
-      setBusy(false);
-      if (r.error) {
-        setMsg(formatAuthError(r.error.message));
+      try {
+        let r = await sb.auth.signInWithPassword({ email: em, password });
+        if (r.error && isTransientAuthError(r.error.message)) {
+          setIsOk(true);
+          setMsg('Acordando servidor e reconectando…');
+          await wakeUpDatabase(10000);
+          r = await sb.auth.signInWithPassword({ email: em, password });
+          setIsOk(false);
+        }
+        if (r.error) {
+          setMsg(formatAuthError(r.error.message));
+        } else {
+          setMsg('');
+        }
+      } catch (err) {
+        setIsOk(false);
+        setMsg(describeNetworkError(err));
+      } finally {
+        setBusy(false);
       }
       return;
     }
@@ -252,28 +287,38 @@ export const LoginScreen: React.FC<{
     }
 
     setBusy(true);
-    const r = await sb.auth.signUp({ email: em, password });
-    if (r.error) {
-      setBusy(false);
-      setMsg(formatAuthError(r.error.message));
-      return;
-    }
-
-    void broadcastNewUserSignup(em);
-
-    if (!r.data.session) {
-      const loginTry = await sb.auth.signInWithPassword({ email: em, password });
-      setBusy(false);
-      if (loginTry.error) {
-        setMsg(formatAuthError(loginTry.error.message));
-      } else {
+    try {
+      let r = await sb.auth.signUp({ email: em, password });
+      if (r.error && isTransientAuthError(r.error.message)) {
         setIsOk(true);
-        setMsg('Conta criada e conectada!');
+        setMsg('Acordando servidor e criando conta…');
+        await wakeUpDatabase(10000);
+        r = await sb.auth.signUp({ email: em, password });
+        setIsOk(false);
       }
-      return;
-    }
+      if (r.error) {
+        setMsg(formatAuthError(r.error.message));
+        return;
+      }
 
-    setBusy(false);
+      void broadcastNewUserSignup(em);
+
+      if (!r.data.session) {
+        const loginTry = await sb.auth.signInWithPassword({ email: em, password });
+        if (loginTry.error) {
+          setMsg(formatAuthError(loginTry.error.message));
+        } else {
+          setIsOk(true);
+          setMsg('Conta criada e conectada!');
+        }
+        return;
+      }
+    } catch (err) {
+      setIsOk(false);
+      setMsg(describeNetworkError(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const trialDays = saasConfig?.trial_days ?? 14;
@@ -411,7 +456,7 @@ export const LoginScreen: React.FC<{
             disabled={busy}
             onClick={() => void handleAuth('in')}
           >
-            Entrar
+            {busy ? 'Conectando…' : 'Entrar'}
           </button>
           <button
             type="button"

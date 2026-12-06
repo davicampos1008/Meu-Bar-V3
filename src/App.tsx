@@ -34,7 +34,7 @@ import {
 } from './components/Modals';
 import { OwnerSummaryView } from './components/OwnerSummaryView';
 import { LegalDocsModal, PlansView, ProGateCard } from './components/PlansAndLegalModal';
-import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
+import { AppUpdatesModal, OfflineIndicator, PWAInstallButton } from './components/PWAControls';
 import { SalesLandingPage } from './components/SalesLandingPage';
 import { SalesWorkspaceView } from './components/SalesWorkspaceView';
 import { SecondScreenDisplay } from './components/SecondScreenDisplay';
@@ -96,8 +96,10 @@ import {
 import {
   broadcastGlobalRecipeUpdate,
   broadcastMenuUpdate,
+  describeNetworkError,
   realSb,
   sb,
+  wakeUpDatabase,
 } from './lib/supabase';
 import { fetchStoreThreads, subscribeSupportRealtime } from './lib/supportChat';
 import {
@@ -290,6 +292,7 @@ export default function App() {
   // Modal states
   const [showSwitchBar, setShowSwitchBar] = useState(false);
   const [showEditProfile, setShowEditProfile] = useState(false);
+  const [showUpdatesModal, setShowUpdatesModal] = useState(false);
   const [makeDrinkRecipe, setMakeDrinkRecipe] = useState<Recipe | null>(null);
   const [showQr, setShowQr] = useState(false);
   const [showShakers, setShowShakers] = useState(false);
@@ -335,6 +338,32 @@ export default function App() {
   const activeBarIdRef = useRef<string | null>(null);
   const userIdRef = useRef<string | null>(null);
   const seedingRecipesRef = useRef(false);
+  const syncInFlightRef = useRef(false);
+  const seekerSyncInFlightRef = useRef(false);
+  const lastCatalogSyncRef = useRef(0);
+  const lastJobsSyncRef = useRef(0);
+  const recipesRef = useRef<Recipe[]>([]);
+  recipesRef.current = recipes;
+
+  const recipesSignatureEqual = (a: Recipe[], b: Recipe[]): boolean => {
+    if (a === b) return true;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      const x = a[i];
+      const y = b[i];
+      if (
+        x.id !== y.id ||
+        x.name !== y.name ||
+        (x.image_url || '') !== (y.image_url || '') ||
+        (x.audit_status || '') !== (y.audit_status || '') ||
+        Boolean(x.verified) !== Boolean(y.verified) ||
+        Boolean(x.is_public) !== Boolean(y.is_public)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
 
   const dedupeRecipes = (list: Recipe[]): Recipe[] => {
     const seen = new Map<string, Recipe>();
@@ -631,55 +660,79 @@ export default function App() {
     }
   };
 
-  const silentSyncBarData = async (barId: string, uid?: string, mgr?: boolean) => {
-    if (typeof document !== 'undefined' && document.hidden) return;
-    const [r0, r1, r2, r3, r4] = await Promise.all([
-      sb.from('bars').select('*').eq('id', barId).maybeSingle(),
-      sb.from('bar_items').select('*').eq('bar_id', barId).order('name'),
-      sb.from('recipes').select('*').order('name'),
-      sb.from('bar_prices').select('recipe_id, price').eq('bar_id', barId),
-      sb.from('bar_members').select('*').eq('bar_id', barId),
-    ]);
+  const silentSyncBarData = async (
+    barId: string,
+    uid?: string,
+    mgr?: boolean,
+    forceFullCatalog = false
+  ) => {
+    if (!forceFullCatalog && typeof document !== 'undefined' && document.hidden) return;
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+    try {
+      const now = Date.now();
+      const shouldFetchRecipes =
+        forceFullCatalog ||
+        recipesRef.current.length === 0 ||
+        now - lastCatalogSyncRef.current >= 60000;
+      const shouldFetchJobs =
+        Boolean(uid) &&
+        (forceFullCatalog || now - lastJobsSyncRef.current >= 35000);
 
-    if (!r0.error && r0.data) {
-      const nextBar = r0.data as Bar;
-      setActiveBar((prev) => {
-        if (prev && JSON.stringify(prev) === JSON.stringify(nextBar)) return prev;
-        applyBarTheme(nextBar, uiThemeModeRef.current);
-        return nextBar;
-      });
-    }
-    if (!r1.error && r1.data) {
-      const nextItems = r1.data as BarItem[];
-      setItems((prev) =>
-        JSON.stringify(prev) === JSON.stringify(nextItems) ? prev : nextItems
-      );
-    }
-    if (!r2.error && r2.data) {
-      const nextRecipes = dedupeRecipes(r2.data as Recipe[]);
-      setRecipes((prev) =>
-        JSON.stringify(prev) === JSON.stringify(nextRecipes) ? prev : nextRecipes
-      );
-    }
-    if (!r3.error && r3.data) {
-      const prMap: Record<string, number> = {};
-      (r3.data as { recipe_id: string; price: number }[]).forEach((x) => {
-        prMap[x.recipe_id] = Number(x.price);
-      });
-      setPrices((prev) =>
-        JSON.stringify(prev) === JSON.stringify(prMap) ? prev : prMap
-      );
-    }
-    if (!r4.error && r4.data) {
-      const nextMem = r4.data as BarMember[];
-      setMembers((prev) =>
-        JSON.stringify(prev) === JSON.stringify(nextMem) ? prev : nextMem
-      );
-    }
+      const [r0, r1, r3, r4, r2] = await Promise.all([
+        sb.from('bars').select('*').eq('id', barId).maybeSingle(),
+        sb.from('bar_items').select('*').eq('bar_id', barId).order('name'),
+        sb.from('bar_prices').select('recipe_id, price').eq('bar_id', barId),
+        sb.from('bar_members').select('*').eq('bar_id', barId),
+        shouldFetchRecipes
+          ? sb.from('recipes').select('*').order('name')
+          : Promise.resolve({ error: null, data: null }),
+      ]);
 
-    await Promise.all([refreshOrders(barId), refreshTableTabs(barId)]);
-    if (uid) {
-      await loadJobsAndRequests(uid, barId, Boolean(mgr));
+      if (!r0.error && r0.data) {
+        const nextBar = r0.data as Bar;
+        setActiveBar((prev) => {
+          if (prev && JSON.stringify(prev) === JSON.stringify(nextBar)) return prev;
+          applyBarTheme(nextBar, uiThemeModeRef.current);
+          return nextBar;
+        });
+      }
+      if (!r1.error && r1.data) {
+        const nextItems = r1.data as BarItem[];
+        setItems((prev) =>
+          JSON.stringify(prev) === JSON.stringify(nextItems) ? prev : nextItems
+        );
+      }
+      if (shouldFetchRecipes && !r2.error && r2.data) {
+        lastCatalogSyncRef.current = Date.now();
+        const nextRecipes = dedupeRecipes(r2.data as Recipe[]);
+        setRecipes((prev) =>
+          recipesSignatureEqual(prev, nextRecipes) ? prev : nextRecipes
+        );
+      }
+      if (!r3.error && r3.data) {
+        const prMap: Record<string, number> = {};
+        (r3.data as { recipe_id: string; price: number }[]).forEach((x) => {
+          prMap[x.recipe_id] = Number(x.price);
+        });
+        setPrices((prev) =>
+          JSON.stringify(prev) === JSON.stringify(prMap) ? prev : prMap
+        );
+      }
+      if (!r4.error && r4.data) {
+        const nextMem = r4.data as BarMember[];
+        setMembers((prev) =>
+          JSON.stringify(prev) === JSON.stringify(nextMem) ? prev : nextMem
+        );
+      }
+
+      await Promise.all([refreshOrders(barId), refreshTableTabs(barId)]);
+      if (uid && shouldFetchJobs) {
+        lastJobsSyncRef.current = Date.now();
+        await loadJobsAndRequests(uid, barId, Boolean(mgr));
+      }
+    } finally {
+      syncInFlightRef.current = false;
     }
   };
 
@@ -812,22 +865,41 @@ export default function App() {
     localStorage.setItem('last_bar_' + uid, bar.id);
     applyBarTheme(bar, uiThemeModeRef.current);
 
-    const [r1, r2, r3, r5] = await Promise.all([
+    const hasCachedRecipes = recipesRef.current.length > 0;
+    const [r1, r3, r5, r2] = await Promise.all([
       sb.from('bar_items').select('*').eq('bar_id', bar.id).order('name'),
-      sb.from('recipes').select('*').order('name'),
       sb.from('bar_prices').select('recipe_id, price').eq('bar_id', bar.id),
       sb.from('bar_members').select('*').eq('bar_id', bar.id),
+      hasCachedRecipes
+        ? Promise.resolve({ error: null, data: null })
+        : sb.from('recipes').select('*').order('name'),
+      refreshOrders(bar.id),
+      refreshTableTabs(bar.id),
     ]);
 
     setItems((r1.data as BarItem[]) || []);
-    const initialRecipes = dedupeRecipes((r2.data as Recipe[]) || []);
-    setRecipes(initialRecipes);
-    if (isSuperAdmin(user?.email)) {
-      void ensureExtendedRecipesSeeded(initialRecipes, uid).then((seeded) => {
-        setRecipes((prev) =>
-          JSON.stringify(prev) === JSON.stringify(seeded) ? prev : seeded
-        );
-      });
+    if (!hasCachedRecipes && !r2.error && r2.data) {
+      lastCatalogSyncRef.current = Date.now();
+      const initialRecipes = dedupeRecipes((r2.data as Recipe[]) || []);
+      setRecipes(initialRecipes);
+      if (isSuperAdmin(user?.email)) {
+        void ensureExtendedRecipesSeeded(initialRecipes, uid).then((seeded) => {
+          setRecipes((prev) => (recipesSignatureEqual(prev, seeded) ? prev : seeded));
+        });
+      }
+    } else if (hasCachedRecipes) {
+      // Atualiza catálogo global em segundo plano sem travar a entrada no bar
+      void sb
+        .from('recipes')
+        .select('*')
+        .order('name')
+        .then((res) => {
+          if (!res.error && res.data) {
+            lastCatalogSyncRef.current = Date.now();
+            const fresh = dedupeRecipes(res.data as Recipe[]);
+            setRecipes((prev) => (recipesSignatureEqual(prev, fresh) ? prev : fresh));
+          }
+        });
     }
     const prMap: Record<string, number> = {};
     ((r3.data as { recipe_id: string; price: number }[]) || []).forEach((x) => {
@@ -836,9 +908,9 @@ export default function App() {
     setPrices(prMap);
     setMembers((r5.data as BarMember[]) || []);
 
-    await Promise.all([refreshOrders(bar.id), refreshTableTabs(bar.id)]);
     const mgr = barRole === 'owner' || barRole === 'dono' || barRole === 'gerente';
-    await loadJobsAndRequests(uid, bar.id, mgr);
+    lastJobsSyncRef.current = Date.now();
+    void loadJobsAndRequests(uid, bar.id, mgr);
 
     if (!preserveTab) {
       if (barRole === 'cozinha') {
@@ -867,89 +939,99 @@ export default function App() {
 
   const loadUserWorkspace = async (u: User) => {
     setLoadErr('');
-    void loadUserNotifications(u.id).then((list) => setUserNotifications(list));
-    const profRes = await sb
-      .from('staff_profiles')
-      .select('*')
-      .eq('user_id', u.id)
-      .maybeSingle();
+    try {
+      void loadUserNotifications(u.id).then((list) => setUserNotifications(list));
+      const [profRes, ownInitial] = await Promise.all([
+        sb.from('staff_profiles').select('*').eq('user_id', u.id).maybeSingle(),
+        sb.from('bars').select('*').eq('owner', u.id),
+      ]);
 
-    const metaDisplayName = String(
-      u.user_metadata?.display_name ||
-        u.user_metadata?.full_name ||
-        u.user_metadata?.name ||
-        ''
-    ).trim();
-    const metaAvatarUrl = String(u.user_metadata?.avatar_url || '').trim();
-    const rowProf = profRes.data as StaffProfile | null;
+      let own = ownInitial;
+      if (own.error && /fetch|network|timeout|abort/i.test(String(own.error.message || ''))) {
+        await wakeUpDatabase(10000);
+        own = await sb.from('bars').select('*').eq('owner', u.id);
+      }
 
-    setProfile(
-      rowProf
-        ? {
-            ...rowProf,
-            display_name:
-              rowProf.display_name || metaDisplayName || (u.email || '').split('@')[0] || 'Profissional',
-            avatar_url: rowProf.avatar_url || metaAvatarUrl || '',
-          }
-        : {
-            user_id: u.id,
-            display_name: metaDisplayName || (u.email || '').split('@')[0] || 'Profissional',
-            avatar_url: metaAvatarUrl || '',
-            resume_pdf_url: '',
-            location: '',
-            skills: [],
-            work_mode: 'ambos',
-            experience_years: 0,
-            bio: '',
-            availability: '',
-          }
-    );
+      const metaDisplayName = String(
+        u.user_metadata?.display_name ||
+          u.user_metadata?.full_name ||
+          u.user_metadata?.name ||
+          ''
+      ).trim();
+      const metaAvatarUrl = String(u.user_metadata?.avatar_url || '').trim();
+      const rowProf = profRes.data as StaffProfile | null;
 
-    const own = await sb.from('bars').select('*').eq('owner', u.id);
-    if (own.error) {
-      setLoadErr(own.error.message);
-      setBooting(false);
-      return;
-    }
-    const mem = await sb.from('bar_members').select('role, name, bars(*)').eq('user_id', u.id);
-    const map: Record<string, BarEntry> = {};
-    // Garante estritamente que apenas lojas do próprio dono ou onde é membro apareçam
-    ((own.data as Bar[]) || [])
-      .filter((b) => b && b.owner === u.id)
-      .forEach((b) => {
-        map[b.id] = { bar: b, role: 'owner' };
+      setProfile(
+        rowProf
+          ? {
+              ...rowProf,
+              display_name:
+                rowProf.display_name || metaDisplayName || (u.email || '').split('@')[0] || 'Profissional',
+              avatar_url: rowProf.avatar_url || metaAvatarUrl || '',
+            }
+          : {
+              user_id: u.id,
+              display_name: metaDisplayName || (u.email || '').split('@')[0] || 'Profissional',
+              avatar_url: metaAvatarUrl || '',
+              resume_pdf_url: '',
+              location: '',
+              skills: [],
+              work_mode: 'ambos',
+              experience_years: 0,
+              bio: '',
+              availability: '',
+            }
+      );
+
+      if (own.error) {
+        setLoadErr(describeNetworkError(own.error.message));
+        setBooting(false);
+        return;
+      }
+      const mem = await sb.from('bar_members').select('role, name, bars(*)').eq('user_id', u.id);
+      const map: Record<string, BarEntry> = {};
+      // Garante estritamente que apenas lojas do próprio dono ou onde é membro apareçam
+      ((own.data as Bar[]) || [])
+        .filter((b) => b && b.owner === u.id)
+        .forEach((b) => {
+          map[b.id] = { bar: b, role: 'owner' };
+        });
+      (
+        ((mem.data as unknown as { role: string; bars: Bar | null }[]) || [])
+      ).forEach((m) => {
+        if (m.bars && m.bars.id && !map[m.bars.id]) {
+          map[m.bars.id] = { bar: m.bars, role: m.role };
+        }
       });
-    (
-      ((mem.data as unknown as { role: string; bars: Bar | null }[]) || [])
-    ).forEach((m) => {
-      if (m.bars && m.bars.id && !map[m.bars.id]) {
-        map[m.bars.id] = { bar: m.bars, role: m.role };
+
+      const list = Object.values(map);
+      setBars(list);
+
+      const persisted = loadPersistedNavState();
+      const hasSavedTab = Boolean(persisted.tab && VALID_BAR_TABS.has(persisted.tab));
+
+      if (list.length > 0 && persisted.screenMode !== 'seeker') {
+        const savedBar = localStorage.getItem('last_bar_' + u.id);
+        const pick = list.find((x) => x.bar.id === savedBar) || list[0];
+        await openBar(pick.bar, pick.role, u.id, hasSavedTab);
+        if (persisted.screenMode === 'onboarding') {
+          setScreenMode('onboarding');
+        }
+      } else {
+        applyBarTheme(null, uiThemeModeRef.current);
+        setActiveBar(null);
+        activeBarIdRef.current = null;
+        setRole(null);
+        lastJobsSyncRef.current = Date.now();
+        void loadJobsAndRequests(u.id, null, false);
+        setSeekerTab(persisted.seekerTab || 'careers');
+        setScreenMode(persisted.screenMode === 'onboarding' ? 'onboarding' : 'seeker');
       }
-    });
-
-    const list = Object.values(map);
-    setBars(list);
-
-    const persisted = loadPersistedNavState();
-    const hasSavedTab = Boolean(persisted.tab && VALID_BAR_TABS.has(persisted.tab));
-
-    if (list.length > 0 && persisted.screenMode !== 'seeker') {
-      const savedBar = localStorage.getItem('last_bar_' + u.id);
-      const pick = list.find((x) => x.bar.id === savedBar) || list[0];
-      await openBar(pick.bar, pick.role, u.id, hasSavedTab);
-      if (persisted.screenMode === 'onboarding') {
-        setScreenMode('onboarding');
-      }
-    } else {
-      applyBarTheme(null, uiThemeModeRef.current);
-      setActiveBar(null);
-      activeBarIdRef.current = null;
-      setRole(null);
-      await loadJobsAndRequests(u.id, null, false);
-      setSeekerTab(persisted.seekerTab || 'careers');
-      setScreenMode(persisted.screenMode === 'onboarding' ? 'onboarding' : 'seeker');
+      setBooting(false);
+    } catch (err) {
+      setLoadErr(describeNetworkError(err));
+      setBooting(false);
     }
-    setBooting(false);
   };
 
   useEffect(() => {
@@ -960,17 +1042,38 @@ export default function App() {
       setPartnerAds(ads);
     });
 
-    sb.auth.getSession().then(({ data }) => {
-      const u = data.session?.user || null;
-      setUser(u);
-      userIdRef.current = u?.id || null;
-      if (!u) {
+    let bootResolved = false;
+    const bootGuard = setTimeout(() => {
+      if (!bootResolved) {
+        bootResolved = true;
         applyBarTheme(null, uiThemeModeRef.current);
         setBooting(false);
-      } else {
-        void loadUserWorkspace(u);
       }
-    });
+    }, 10000);
+
+    sb.auth
+      .getSession()
+      .then(({ data }) => {
+        if (bootResolved) return;
+        bootResolved = true;
+        clearTimeout(bootGuard);
+        const u = data.session?.user || null;
+        setUser(u);
+        userIdRef.current = u?.id || null;
+        if (!u) {
+          applyBarTheme(null, uiThemeModeRef.current);
+          setBooting(false);
+        } else {
+          void loadUserWorkspace(u);
+        }
+      })
+      .catch(() => {
+        if (bootResolved) return;
+        bootResolved = true;
+        clearTimeout(bootGuard);
+        applyBarTheme(null, uiThemeModeRef.current);
+        setBooting(false);
+      });
 
     const { data: listener } = sb.auth.onAuthStateChange((_ev, session) => {
       const u = session?.user || null;
@@ -996,6 +1099,7 @@ export default function App() {
     });
 
     return () => {
+      clearTimeout(bootGuard);
       listener.subscription.unsubscribe();
       if (subRef.current) void sb.removeChannel(subRef.current);
     };
@@ -1223,11 +1327,24 @@ export default function App() {
   useEffect(() => {
     if (isPublicStandaloneRoute || !user) return;
     if (!activeBar || screenMode === 'seeker') {
-      const seekerPoll = setInterval(() => {
-        if (document.hidden) return;
-        void loadJobsAndRequests(user.id, null, false);
-      }, 5000);
-      return () => clearInterval(seekerPoll);
+      const runSeekerSync = async () => {
+        if (document.hidden || seekerSyncInFlightRef.current) return;
+        seekerSyncInFlightRef.current = true;
+        try {
+          await loadJobsAndRequests(user.id, null, false);
+        } finally {
+          seekerSyncInFlightRef.current = false;
+        }
+      };
+      const seekerPoll = setInterval(() => void runSeekerSync(), 18000);
+      const onVis = () => {
+        if (!document.hidden) void runSeekerSync();
+      };
+      document.addEventListener('visibilitychange', onVis);
+      return () => {
+        clearInterval(seekerPoll);
+        document.removeEventListener('visibilitychange', onVis);
+      };
     }
     if (subRef.current) void sb.removeChannel(subRef.current);
 
@@ -1362,14 +1479,21 @@ export default function App() {
       )
       .subscribe();
 
-    // Checagem silenciosa de 5 em 5 segundos para todas as telas do bar
+    // Sincronia leve de reserva a cada 12s (pedidos/comandas já chegam ao vivo via Realtime) + foco de tela
     const poll = setInterval(
-      () => void silentSyncBarData(activeBar.id, user.id, isManager),
-      5000
+      () => void silentSyncBarData(activeBar.id, user.id, isManager, false),
+      12000
     );
+    const onVisibility = () => {
+      if (!document.hidden) {
+        void silentSyncBarData(activeBar.id, user.id, isManager, false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
       clearInterval(poll);
+      document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('online', onOnline);
       void sb.removeChannel(ch);
       void sb.removeChannel(callCh);
@@ -1429,6 +1553,7 @@ export default function App() {
     seekerOverlay,
     standaloneModal,
     showEditProfile,
+    showUpdatesModal,
     createDrinkMode,
     showShakers,
     showQr,
@@ -1448,6 +1573,7 @@ export default function App() {
     seekerOverlay,
     standaloneModal,
     showEditProfile,
+    showUpdatesModal,
     createDrinkMode,
     showShakers,
     showQr,
@@ -1525,6 +1651,11 @@ export default function App() {
     }
     if (st.showEditProfile) {
       setShowEditProfile(false);
+      keepGuard();
+      return;
+    }
+    if (st.showUpdatesModal) {
+      setShowUpdatesModal(false);
       keepGuard();
       return;
     }
@@ -1745,13 +1876,27 @@ export default function App() {
         <div className="gate">
           <h1>Erro ao carregar seus bares</h1>
           <p className="mu">{loadErr}</p>
-          <button
-            type="button"
-            className="b mt-4.5"
-            onClick={() => user && void loadUserWorkspace(user)}
-          >
-            Tentar de novo
-          </button>
+          <div className="row mt-4.5 justify-center">
+            <button
+              type="button"
+              className="b"
+              onClick={async () => {
+                if (!user) return;
+                setBooting(true);
+                await wakeUpDatabase(10000);
+                await loadUserWorkspace(user);
+              }}
+            >
+              ⚡ Acordar servidor e tentar de novo
+            </button>
+            <button
+              type="button"
+              className="b g"
+              onClick={() => void sb.auth.signOut()}
+            >
+              Trocar conta
+            </button>
+          </div>
         </div>
       </>
     );
@@ -2367,6 +2512,7 @@ export default function App() {
   const floatingBackInfo = (() => {
     if (legalModal) return { show: true, label: 'Fechar documento' };
     if (showEditProfile) return { show: true, label: 'Fechar perfil' };
+    if (showUpdatesModal) return { show: true, label: 'Fechar atualizações' };
     if (seekerOverlay) return { show: true, label: 'Voltar' };
     if (standaloneModal) return { show: true, label: 'Voltar' };
     if (
@@ -3246,7 +3392,7 @@ export default function App() {
                   uiThemeMode={uiThemeMode}
                   onToggleTheme={toggleUiThemeMode}
                   onRefresh={async () => {
-                    await silentSyncBarData(activeBar.id, user.id, isManager);
+                    await silentSyncBarData(activeBar.id, user.id, isManager, true);
                     showToast('Resumo atualizado em tempo real!');
                   }}
                   onGoQueue={(station) => {
@@ -3729,6 +3875,7 @@ export default function App() {
                   userEmail={user.email}
                   avatarUrl={avatarUrl}
                   onOpenEditProfile={() => setShowEditProfile(true)}
+                  onOpenUpdates={() => setShowUpdatesModal(true)}
                   onToast={showToast}
                 />
                 <AdSlot
@@ -4050,6 +4197,18 @@ export default function App() {
             }
           }}
           onClose={() => setShowEditProfile(false)}
+          onToast={showToast}
+        />
+      )}
+
+      {showUpdatesModal && (
+        <AppUpdatesModal
+          onCloudSync={async () => {
+            if (activeBar && user) {
+              await silentSyncBarData(activeBar.id, user.id, isManager, true);
+            }
+          }}
+          onClose={() => setShowUpdatesModal(false)}
           onToast={showToast}
         />
       )}

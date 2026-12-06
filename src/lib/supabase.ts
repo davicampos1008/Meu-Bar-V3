@@ -28,7 +28,137 @@ export const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || FALLB
 export const MEDIA_BUCKET = 'bar-media';
 export const RECIPE_BUCKET = 'recipes';
 
-export const realSb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+const RETRYABLE_HTTP_STATUS = new Set([408, 425, 500, 502, 503, 504, 520, 521, 522, 523, 524]);
+
+function isNetworkLikeError(err: unknown): boolean {
+  const msg = String(err instanceof Error ? err.message : err || '').toLowerCase();
+  return (
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('network request failed') ||
+    msg.includes('load failed') ||
+    msg.includes('err_network') ||
+    msg.includes('err_internet') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('aborted')
+  );
+}
+
+export function describeNetworkError(raw: unknown): string {
+  const txt = String(raw instanceof Error ? raw.message : raw || '').trim();
+  const low = txt.toLowerCase();
+  if (
+    low.includes('failed to fetch') ||
+    low.includes('networkerror') ||
+    low.includes('network request failed') ||
+    low.includes('load failed') ||
+    low.includes('err_network') ||
+    low.includes('fetch')
+  ) {
+    return 'Não foi possível conectar ao servidor agora (conexão 4G/Wi-Fi instável ou servidor iniciando). Aguarde 3 segundos e tente novamente.';
+  }
+  if (low.includes('timeout') || low.includes('timed out') || low.includes('aborted')) {
+    return 'O servidor demorou para responder. Toque em tentar novamente para reconectar.';
+  }
+  return txt || 'Erro de comunicação com o servidor.';
+}
+
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController();
+  const callerSignal = init?.signal;
+  if (callerSignal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  const onCallerAbort = () => controller.abort();
+  callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, {
+      ...init,
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+  }
+}
+
+export const resilientSupabaseFetch: typeof fetch = async (input, init) => {
+  const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+  const method = String(init?.method || (typeof input !== 'string' && !(input instanceof URL) ? input.method : 'GET') || 'GET').toUpperCase();
+  const isAuthOrStorage = urlStr.includes('/auth/v1/') || urlStr.includes('/storage/v1/');
+  const isAuthEndpoint = urlStr.includes('/auth/v1/');
+  const timeoutMs = isAuthOrStorage ? 22000 : 15000;
+  const canRetry = method === 'GET' || method === 'HEAD' || method === 'OPTIONS' || isAuthEndpoint;
+  const maxAttempts = canRetry ? 3 : 2;
+
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (init?.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    try {
+      const res = await fetchWithTimeout(input, init, timeoutMs);
+      if (RETRYABLE_HTTP_STATUS.has(res.status) && attempt < maxAttempts - 1 && canRetry) {
+        await new Promise((r) => setTimeout(r, 650 * (attempt + 1)));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastError = err;
+      if (init?.signal?.aborted) throw err;
+      const shouldRetry = attempt < maxAttempts - 1 && (canRetry || isNetworkLikeError(err));
+      if (!shouldRetry) throw err;
+      await new Promise((r) => setTimeout(r, 650 * (attempt + 1)));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Failed to fetch');
+};
+
+export async function wakeUpDatabase(timeoutMs = 10000): Promise<{
+  ok: boolean;
+  latencyMs: number;
+  error?: string;
+}> {
+  if (isSimDbActive()) return { ok: true, latencyMs: 1 };
+  const started = Date.now();
+  try {
+    const res = await fetchWithTimeout(
+      `${SUPABASE_URL.replace(/\/+$/, '')}/auth/v1/health`,
+      {
+        method: 'GET',
+        cache: 'no-store',
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+        },
+      },
+      timeoutMs
+    );
+    return { ok: res.ok || res.status < 500, latencyMs: Date.now() - started };
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - started,
+      error: describeNetworkError(err),
+    };
+  }
+}
+
+export const realSb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+  global: {
+    fetch: resilientSupabaseFetch,
+  },
+  auth: {
+    persistSession: true,
+    autoRefreshToken: true,
+    detectSessionInUrl: true,
+  },
+});
 
 export const sb = new Proxy(realSb, {
   get(target, prop, receiver) {

@@ -34,8 +34,8 @@ interface OwnerSummaryViewProps {
   tableTabs: TableTab[];
   tableCalls: TableCallAlert[];
   hasPricing: boolean;
-  uiThemeMode: UiThemeMode;
-  onToggleTheme: () => void;
+  uiThemeMode?: UiThemeMode;
+  onToggleTheme?: () => void;
   onRefresh: () => Promise<void>;
   onGoQueue: (station?: 'all' | 'bar' | 'cozinha' | 'garcom') => void;
   onGoCashier: () => void;
@@ -82,8 +82,6 @@ export const OwnerSummaryView: React.FC<OwnerSummaryViewProps> = ({
   tableTabs,
   tableCalls,
   hasPricing,
-  uiThemeMode,
-  onToggleTheme,
   onRefresh,
   onGoQueue,
   onGoCashier,
@@ -327,7 +325,7 @@ export const OwnerSummaryView: React.FC<OwnerSummaryViewProps> = ({
             {metrics.openShift
               ? `Caixa aberto por ${metrics.openShift.opened_by}`
               : 'Caixa fechado agora'}{' '}
-            · Atualiza a cada 5s
+            · Sincronizado ao vivo
           </p>
         </div>
 
@@ -355,15 +353,6 @@ export const OwnerSummaryView: React.FC<OwnerSummaryViewProps> = ({
               </button>
             ))}
           </div>
-
-          <button
-            type="button"
-            className="b g sm whitespace-nowrap"
-            onClick={onToggleTheme}
-            title="Alternar entre modo diurno e modo noturno"
-          >
-            {uiThemeMode === 'dark' ? '☀️ Diurno' : '🌙 Noturno'}
-          </button>
 
           <button
             type="button"
@@ -644,17 +633,13 @@ export const OwnerSummaryView: React.FC<OwnerSummaryViewProps> = ({
               </div>
             )}
 
-            <div className="pt-2 border-t border-[var(--bd)] flex flex-wrap gap-2">
-              <button type="button" className="b sm" onClick={onGoCashier}>
-                💵 Caixa
-              </button>
-              <button type="button" className="b g sm" onClick={onOpenQr}>
-                📱 QR Cardápio
-              </button>
-              <button type="button" className="b g sm" onClick={onGoReports}>
-                📊 Relatórios & CSV
-              </button>
-            </div>
+            {metrics.topItems.length > 0 && (
+              <div className="pt-2 border-t border-[var(--bd)] flex flex-wrap gap-2">
+                <button type="button" className="b g sm" onClick={onOpenQr}>
+                  📱 QR Cardápio
+                </button>
+              </div>
+            )}
           </section>
         </div>
       </div>

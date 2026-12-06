@@ -8,7 +8,6 @@ import {
 import { safeExternalUrl } from '../lib/security';
 import { money } from '../lib/utils';
 import type { Bar, PlatformSaaSConfig } from '../types/meubar';
-import { PWAInstallButton } from './PWAControls';
 
 export const ProGateCard: React.FC<{
   featureTitle: string;
@@ -281,17 +280,6 @@ export const PlansView: React.FC<{
               </div>
             </div>
           ))}
-        </div>
-      </div>
-
-      {/* Download Grátis (PWA / Celular / Computador) */}
-      <div className="panel mt-3">
-        <h2 className="!mt-0">Download Grátis do Aplicativo</h2>
-        <p className="mu text-xs">
-          Instale o Meu Bar direto na tela inicial do Android, iPhone ou computador — abre em tela cheia, funciona offline e ocupa quase zero memória.
-        </p>
-        <div className="mt-3">
-          <PWAInstallButton variant="card" />
         </div>
       </div>
 

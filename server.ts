@@ -8,6 +8,7 @@ import {
   executeImageSearch,
   verifySuperAdminBearerToken,
 } from './server/imageSearchCore.ts';
+import { fetchAppUpdateInfo } from './server/appUpdateCore.ts';
 
 dotenv.config();
 
@@ -23,6 +24,13 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  app.get('/api/app-update', async (req, res) => {
+    const requestedRepo = typeof req.query.repo === 'string' ? req.query.repo : null;
+    const result = await fetchAppUpdateInfo(requestedRepo);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(result.status).json(result.body);
   });
 
   // Pesquisa real na Internet por fotos de drinks com filtros de definição/profissionalismo (somente ADM)

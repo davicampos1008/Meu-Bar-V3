@@ -3,6 +3,11 @@
   "appName": "Meu Bar",
   "webDir": "dist",
   "bundledWebRuntime": false,
+  "server": {
+    "url": "https://meu-bar-v3.vercel.app",
+    "cleartext": false,
+    "androidScheme": "https"
+  },
   "android": {
     "allowMixedContent": false,
     "backgroundColor": "#120d0c"
